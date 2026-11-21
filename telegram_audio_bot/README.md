@@ -1,0 +1,57 @@
+# Bot de audio para Telegram
+
+Bot asíncrono en Python que convierte un enlace público de YouTube en MP3 y lo
+envía con `sendAudio`. El MP3 conserva los metadatos y la portada incrustada;
+Telegram también recibe `title`, `performer`, `duration` cuando está disponible
+y una miniatura JPEG de hasta 320 × 320 px y menos de 200 KB.
+
+## Requisitos
+
+- Python 3.11 o posterior
+- `ffmpeg` en el `PATH`
+- Dependencias de `requirements.txt`
+- `TELEGRAM_BOT_TOKEN` creado con BotFather y guardado como secreto
+
+## Ejecutar en Replit
+
+Guarda el token como secreto `TELEGRAM_BOT_TOKEN` y ejecuta desde la raíz del
+proyecto:
+
+```sh
+python -m telegram_audio_bot.app
+```
+
+El flujo de trabajo `Telegram Audio Bot` ejecuta ese mismo comando. El proceso
+usa long polling, por lo que no necesita un puerto HTTP público.
+
+## Ejecutar con Docker
+
+Desde la raíz del proyecto:
+
+```sh
+docker build -f telegram_audio_bot/Dockerfile -t telegram-audio-bot telegram_audio_bot
+docker run --rm -e TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" telegram-audio-bot
+```
+
+## Uso
+
+- `/start` o `/ayuda`: instrucciones
+- `/calidad 320K`, `/calidad 192K` o `/calidad 128K`: elegir calidad por usuario
+- Envía un enlace individual de YouTube o `youtu.be`
+
+La calidad inicial es `192K`. Se puede cambiar con `DEFAULT_AUDIO_QUALITY`.
+Para proteger el proceso, el bot acepta YouTube, limita la concurrencia a dos
+descargas y rechaza MP3 finales mayores de 48 MB.
+
+Cada petición usa una carpeta temporal propia. Se elimina después del envío o
+ante cualquier error. El bot usa `yt-dlp` sin shell, verifica la ruta final
+informada después del postprocesado y conserva la portada embebida aunque
+Telegram no acepte la miniatura por alguna anomalía del origen.
+
+## Comprobación local
+
+Desde la raíz:
+
+```sh
+python3 -m unittest discover -s telegram_audio_bot/tests
+```
