@@ -4,6 +4,8 @@ Bot asíncrono en Python que convierte un enlace público de YouTube en MP3 y lo
 envía con `sendAudio`. El MP3 conserva los metadatos y la portada incrustada;
 Telegram también recibe `title`, `performer`, `duration` cuando está disponible
 y una miniatura JPEG de hasta 320 × 320 px y menos de 200 KB.
+El estado de descarga se actualiza en el chat con una barra de progreso y todos
+los mensajes de texto del bot aparecen en negrita.
 
 ## Requisitos
 

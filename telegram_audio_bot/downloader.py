@@ -9,6 +9,7 @@ import signal
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Awaitable, Callable
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -28,6 +29,13 @@ class DownloadTimeout(DownloadError):
 
 
 @dataclass(frozen=True)
+class DownloadProgress:
+    percent: float | None
+    downloaded_bytes: int
+    total_bytes: int | None
+
+
+@dataclass(frozen=True)
 class DownloadedAudio:
     audio_path: Path
     thumbnail_path: Path | None
@@ -41,6 +49,7 @@ async def download_audio(
     url: str,
     quality: str,
     work_dir: Path,
+    on_progress: Callable[[DownloadProgress], Awaitable[None]] | None = None,
 ) -> DownloadedAudio:
     work_dir.mkdir(parents=True, exist_ok=True)
     info = await _read_video_info(url)
@@ -56,7 +65,6 @@ async def download_audio(
         [
             "--ignore-config",
             "--no-warnings",
-            "--no-progress",
             "--no-playlist",
             "--socket-timeout",
             "20",
@@ -66,6 +74,16 @@ async def download_audio(
             "2",
             "--max-filesize",
             "200M",
+            "--progress",
+            "--newline",
+            "--progress-delta",
+            "1",
+            "--progress-template",
+            (
+                "download:TG_PROGRESS|%(progress._percent)s|"
+                "%(progress._downloaded_bytes)s|%(progress._total_bytes)s|"
+                "%(progress._total_bytes_estimate)s"
+            ),
             "-x",
             "--audio-format",
             "mp3",
@@ -83,6 +101,7 @@ async def download_audio(
             url,
         ],
         timeout=DOWNLOAD_TIMEOUT_SECONDS,
+        on_progress=on_progress,
     )
 
     audio_path = _resolve_final_path(output, work_dir)
@@ -135,7 +154,11 @@ async def _read_video_info(url: str) -> dict[str, object]:
     return info
 
 
-async def _run_ytdlp(arguments: list[str], timeout: int) -> str:
+async def _run_ytdlp(
+    arguments: list[str],
+    timeout: int,
+    on_progress: Callable[[DownloadProgress], Awaitable[None]] | None = None,
+) -> str:
     if shutil.which("ffmpeg") is None:
         raise DownloadError("ffmpeg no está instalado en el sistema.")
 
@@ -149,17 +172,32 @@ async def _run_ytdlp(arguments: list[str], timeout: int) -> str:
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
+    assert process.stdout is not None
+    assert process.stderr is not None
+    stdout_task = asyncio.create_task(process.stdout.read())
+    stderr_task = asyncio.create_task(
+        _consume_stderr(process.stderr, on_progress)
+    )
+    stream_tasks = (stdout_task, stderr_task)
     try:
-        stdout, _stderr = await asyncio.wait_for(
-            process.communicate(), timeout=timeout
+        stdout, _ = await asyncio.wait_for(
+            asyncio.gather(*stream_tasks),
+            timeout=timeout,
         )
+        await process.wait()
     except asyncio.TimeoutError as error:
         await _terminate_process_group(process)
+        await _cancel_stream_tasks(stream_tasks)
         raise DownloadTimeout(
             "La descarga excedió el tiempo máximo permitido."
         ) from error
     except asyncio.CancelledError:
         await _terminate_process_group(process)
+        await _cancel_stream_tasks(stream_tasks)
+        raise
+    except Exception:
+        await _terminate_process_group(process)
+        await _cancel_stream_tasks(stream_tasks)
         raise
 
     if process.returncode != 0:
@@ -169,6 +207,61 @@ async def _run_ytdlp(arguments: list[str], timeout: int) -> str:
         return stdout.decode("utf-8").strip()
     except UnicodeDecodeError as error:
         raise DownloadError("yt-dlp devolvió una salida no válida.") from error
+
+
+async def _consume_stderr(
+    stream: asyncio.StreamReader,
+    on_progress: Callable[[DownloadProgress], Awaitable[None]] | None,
+) -> None:
+    while line := await stream.readline():
+        if on_progress is None:
+            continue
+        progress = _parse_progress_line(line)
+        if progress is not None:
+            await on_progress(progress)
+
+
+def _parse_progress_line(line: bytes) -> DownloadProgress | None:
+    text = line.decode("utf-8", errors="replace").strip()
+    if not text.startswith("TG_PROGRESS|"):
+        return None
+    fields = text.split("|")
+    if len(fields) != 5:
+        return None
+
+    percent = _float_or_none(fields[1])
+    downloaded = _int_or_none(fields[2]) or 0
+    total = _int_or_none(fields[3]) or _int_or_none(fields[4])
+    if percent is None and total:
+        percent = downloaded * 100 / total
+    if percent is not None:
+        percent = min(100.0, max(0.0, percent))
+    return DownloadProgress(
+        percent=percent,
+        downloaded_bytes=downloaded,
+        total_bytes=total,
+    )
+
+
+async def _cancel_stream_tasks(tasks: tuple[asyncio.Task, ...]) -> None:
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _float_or_none(value: str) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _int_or_none(value: str) -> int | None:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
 
 
 async def _terminate_process_group(

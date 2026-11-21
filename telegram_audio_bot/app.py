@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from html import escape
 import logging
 import re
 import shutil
@@ -9,6 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from telegram import InputFile, Update
+from telegram.constants import ParseMode
 from telegram.error import NetworkError, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
@@ -27,6 +29,7 @@ from telegram_audio_bot.config import (
 )
 from telegram_audio_bot.downloader import (
     DownloadError,
+    DownloadProgress,
     DownloadTimeout,
     DownloadedAudio,
     download_audio,
@@ -53,7 +56,8 @@ async def start(
 ) -> None:
     if update.effective_message is None:
         return
-    await update.effective_message.reply_text(
+    await _reply_bold(
+        update.effective_message,
         "Envíame un enlace público de YouTube y te devolveré un MP3 "
         "con portada y metadatos usando sendAudio.\n\n"
         "Calidad predeterminada: "
@@ -69,7 +73,8 @@ async def quality_command(
     if update.effective_message is None:
         return
     if not context.args:
-        await update.effective_message.reply_text(
+        await _reply_bold(
+            update.effective_message,
             "Calidades disponibles: 320K, 192K y 128K.\n"
             "Ejemplo: /calidad 192K"
         )
@@ -79,13 +84,15 @@ async def quality_command(
     if selected.isdigit():
         selected += "K"
     if selected not in ALLOWED_QUALITIES:
-        await update.effective_message.reply_text(
+        await _reply_bold(
+            update.effective_message,
             "Calidad no válida. Usa 320K, 192K o 128K."
         )
         return
 
     context.user_data["audio_quality"] = selected
-    await update.effective_message.reply_text(
+    await _reply_bold(
+        update.effective_message,
         f"Calidad guardada para tus próximas descargas: {selected}."
     )
 
@@ -101,20 +108,40 @@ async def handle_text(
 
     urls = [match.rstrip(".,;!?)]}") for match in _URL_PATTERN.findall(message.text)]
     if len(urls) != 1:
-        await message.reply_text(
+        await _reply_bold(
+            message,
             "Envíame un solo enlace de YouTube en cada mensaje."
         )
         return
     try:
         url = validate_source_url(urls[0])
     except ValueError as error:
-        await message.reply_text(str(error))
+        await _reply_bold(message, str(error))
         return
 
     quality = str(context.user_data.get("audio_quality", DEFAULT_QUALITY))
-    status = await message.reply_text(
-        f"Preparando el MP3 en calidad {quality}. Puede tardar unos minutos."
+    status = await _reply_bold(
+        message,
+        f"Consultando el enlace. Prepararé el MP3 en calidad {quality}.",
     )
+    progress_state = {"last_update": 0.0, "last_text": ""}
+    loop = asyncio.get_running_loop()
+
+    async def report_progress(progress: DownloadProgress) -> None:
+        progress_text = _format_progress(progress)
+        now = loop.time()
+        is_complete = progress.percent is not None and progress.percent >= 100
+        if (
+            progress_text == progress_state["last_text"]
+            or (
+                now - progress_state["last_update"] < 1.2
+                and not is_complete
+            )
+        ):
+            return
+        progress_state["last_update"] = now
+        progress_state["last_text"] = progress_text
+        await _safe_edit(status, progress_text)
 
     user_lock = _USER_LOCKS[user.id % len(_USER_LOCKS)]
     try:
@@ -127,6 +154,7 @@ async def handle_text(
                         url=url,
                         quality=quality,
                         work_dir=Path(temp_dir),
+                        on_progress=report_progress,
                     )
                     await _send_audio(
                         context.application,
@@ -213,9 +241,56 @@ async def _send_audio(
 
 async def _safe_edit(message, text: str) -> None:
     try:
-        await message.edit_text(text)
+        await message.edit_text(
+            _bold_html(text),
+            parse_mode=ParseMode.HTML,
+        )
     except TelegramError:
         logger.info("No se pudo actualizar el mensaje de estado")
+
+
+async def _reply_bold(message, text: str):
+    return await message.reply_text(
+        _bold_html(text),
+        parse_mode=ParseMode.HTML,
+    )
+
+
+def _bold_html(text: str) -> str:
+    return f"<b>{escape(text)}</b>"
+
+
+def _format_progress(progress: DownloadProgress) -> str:
+    if progress.percent is None:
+        marker = int(progress.downloaded_bytes / 2_000_000) % 12
+        bar = _progress_bar(marker + 1, width=12)
+        return (
+            f"Descargando audio\n{bar}\n"
+            f"{_format_megabytes(progress.downloaded_bytes)} descargados"
+        )
+
+    percent = round(progress.percent)
+    filled = min(12, round(progress.percent * 12 / 100))
+    bar = _progress_bar(filled, width=12)
+    if percent >= 100:
+        return f"Descarga completa; convirtiendo a MP3\n{bar} 100%"
+
+    size_line = ""
+    if progress.total_bytes:
+        size_line = (
+            f"\n{_format_megabytes(progress.downloaded_bytes)} / "
+            f"{_format_megabytes(progress.total_bytes)}"
+        )
+    return f"Descargando audio\n{bar} {percent}%{size_line}"
+
+
+def _progress_bar(filled: int, width: int) -> str:
+    filled = min(width, max(0, filled))
+    return f"[{'█' * filled}{'░' * (width - filled)}]"
+
+
+def _format_megabytes(size_bytes: int) -> str:
+    return f"{size_bytes / 1_048_576:.1f} MB"
 
 
 async def help_command(
