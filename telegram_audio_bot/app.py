@@ -6,6 +6,7 @@ import logging
 import re
 import shutil
 import tempfile
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
@@ -24,8 +25,15 @@ from telegram.ext import (
 from telegram_audio_bot.config import (
     ALLOWED_QUALITIES,
     DEFAULT_QUALITY,
+    MAX_UPLOAD_BYTES,
     MAX_CONCURRENT_DOWNLOADS,
     validate_configuration,
+)
+from telegram_audio_bot.audio_processing import (
+    AudioProcessingError,
+    TrimmedAudio,
+    parse_start_time,
+    trim_audio,
 )
 from telegram_audio_bot.downloader import (
     DownloadError,
@@ -46,8 +54,31 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("telegram_audio_bot")
 
 _URL_PATTERN = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+_TRIM_TEXT_PATTERN = re.compile(r"(?i)^r(?:\s+(.+))?$")
+_AUDIO_SUFFIXES = {
+    ".aac",
+    ".flac",
+    ".m4a",
+    ".mp3",
+    ".oga",
+    ".ogg",
+    ".opus",
+    ".wav",
+    ".webm",
+}
 _DOWNLOADS = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 _USER_LOCKS = [asyncio.Lock() for _ in range(32)]
+
+
+@dataclass(frozen=True)
+class AudioSource:
+    file_id: str
+    chat_id: int
+    filename: str | None = None
+    title: str | None = None
+    performer: str | None = None
+    duration: int | None = None
+    file_size: int | None = None
 
 
 async def start(
@@ -62,7 +93,9 @@ async def start(
         "con portada y metadatos usando sendAudio.\n\n"
         "Calidad predeterminada: "
         f"{context.user_data.get('audio_quality', DEFAULT_QUALITY)}.\n"
-        "Cámbiala con /calidad 320K, /calidad 192K o /calidad 128K."
+        "Cámbiala con /calidad 320K, /calidad 192K o /calidad 128K.\n\n"
+        "Para recortar, responde a un audio con r 0:20 o envía /r 0:20. "
+        "También puedes mandar primero un audio y luego usar r 0:20."
     )
 
 
@@ -156,9 +189,15 @@ async def handle_text(
                         work_dir=Path(temp_dir),
                         on_progress=report_progress,
                     )
-                    await _send_audio(
+                    sent_message = await _send_audio(
                         context.application,
                         message.chat_id,
+                        result,
+                    )
+                    _cache_sent_audio(
+                        context.user_data,
+                        message.chat_id,
+                        sent_message,
                         result,
                     )
         if result.thumbnail_path is None:
@@ -197,11 +236,225 @@ async def handle_text(
         )
 
 
+async def trim_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    if update.effective_message is None:
+        return
+    await _handle_trim_request(update, context, " ".join(context.args))
+
+
+async def trim_text_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+    text = message.text or message.caption
+    if text is None:
+        return
+    match = _TRIM_TEXT_PATTERN.fullmatch(text.strip())
+    if match is not None:
+        source = _audio_source_from_message(message) if message.text is None else None
+        await _handle_trim_request(
+            update,
+            context,
+            match.group(1) or "",
+            source=source,
+        )
+
+
+async def handle_audio_upload(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+
+    source = _audio_source_from_message(message)
+    if source is None:
+        return
+    context.user_data["last_audio_source"] = source
+
+    match = _TRIM_TEXT_PATTERN.fullmatch((message.caption or "").strip())
+    if match is not None:
+        await _handle_trim_request(
+            update,
+            context,
+            match.group(1) or "",
+            source=source,
+        )
+        return
+
+    await _reply_bold(
+        message,
+        "Audio recibido. Responde a este mensaje con r 0:20 o envía r 0:20 "
+        "para conservar el audio desde ese punto hasta el final.",
+    )
+
+
+async def _handle_trim_request(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    time_value: str,
+    source: AudioSource | None = None,
+) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+
+    try:
+        start_seconds = parse_start_time(time_value)
+    except ValueError as error:
+        await _reply_bold(message, str(error))
+        return
+
+    if source is None and message.reply_to_message is not None:
+        source = _audio_source_from_message(message.reply_to_message)
+    if source is None:
+        cached = context.user_data.get("last_audio_source")
+        if isinstance(cached, AudioSource) and cached.chat_id == message.chat_id:
+            source = cached
+    if source is None:
+        await _reply_bold(
+            message,
+            "Responde a un audio con r 0:20 o envía primero un audio. "
+            "También puedes recortar el último audio recibido en este chat.",
+        )
+        return
+
+    status = await _reply_bold(
+        message,
+        f"Validando el audio para recortarlo desde {time_value}.",
+    )
+    user_lock = _USER_LOCKS[user.id % len(_USER_LOCKS)]
+    try:
+        async with user_lock:
+            async with _DOWNLOADS:
+                with tempfile.TemporaryDirectory(
+                    prefix=f"telegram-trim-{user.id}-"
+                ) as temp_dir:
+                    work_dir = Path(temp_dir)
+                    source_path = work_dir / _safe_source_filename(source.filename)
+                    remote_file = await context.bot.get_file(source.file_id)
+                    remote_size = getattr(remote_file, "file_size", None)
+                    if remote_size and remote_size > MAX_UPLOAD_BYTES:
+                        raise AudioProcessingError(
+                            "El audio supera el límite seguro de 48 MB."
+                        )
+                    await remote_file.download_to_drive(custom_path=source_path)
+                    if not source_path.is_file() or source_path.stat().st_size == 0:
+                        raise AudioProcessingError(
+                            "Telegram no entregó un archivo de audio válido."
+                        )
+                    if source_path.stat().st_size > MAX_UPLOAD_BYTES:
+                        raise AudioProcessingError(
+                            "El audio supera el límite seguro de 48 MB."
+                        )
+
+                    result = await trim_audio(
+                        source_path=source_path,
+                        work_dir=work_dir,
+                        start_seconds=start_seconds,
+                        preferred_title=(
+                            source.title
+                            or (
+                                Path(source.filename).stem
+                                if source.filename
+                                else None
+                            )
+                        ),
+                        preferred_performer=source.performer,
+                    )
+                    sent_message = await _send_audio(
+                        context.application,
+                        message.chat_id,
+                        result,
+                    )
+                    _cache_sent_audio(
+                        context.user_data,
+                        message.chat_id,
+                        sent_message,
+                        result,
+                    )
+        await _safe_edit(status, "Audio recortado y enviado.")
+    except ValueError as error:
+        await _safe_edit(status, str(error))
+    except AudioProcessingError as error:
+        logger.info("No se pudo recortar un audio: %s", error)
+        await _safe_edit(status, str(error))
+    except (OSError, NetworkError) as error:
+        logger.warning(
+            "Falló una operación de red o de archivo (%s)",
+            type(error).__name__,
+        )
+        await _safe_edit(
+            status,
+            "Hubo un problema al descargar o procesar el audio. Inténtalo de nuevo.",
+        )
+    except TelegramError as error:
+        logger.warning("Telegram rechazó el audio (%s)", type(error).__name__)
+        await _safe_edit(
+            status,
+            "Telegram no pudo obtener o enviar el audio. Inténtalo de nuevo.",
+        )
+    except Exception as error:
+        logger.error("Error inesperado al recortar audio (%s)", type(error).__name__)
+        await _safe_edit(status, "Ocurrió un error inesperado al recortar el audio.")
+
+
+def _audio_source_from_message(message) -> AudioSource | None:
+    audio = message.audio or message.voice
+    if audio is None and message.document is not None:
+        document = message.document
+        suffix = Path(document.file_name or "").suffix.lower()
+        mime_type = document.mime_type or ""
+        if not mime_type.startswith("audio/") and suffix not in _AUDIO_SUFFIXES:
+            return None
+        audio = document
+    if audio is None:
+        return None
+
+    return AudioSource(
+        file_id=audio.file_id,
+        chat_id=message.chat_id,
+        filename=getattr(audio, "file_name", None),
+        title=getattr(audio, "title", None),
+        performer=getattr(audio, "performer", None),
+        duration=getattr(audio, "duration", None),
+        file_size=getattr(audio, "file_size", None),
+    )
+
+
+def _safe_source_filename(filename: str | None) -> str:
+    suffix = Path(filename or "").suffix.lower()
+    return f"source{suffix if suffix in _AUDIO_SUFFIXES else '.audio'}"
+
+
+def _cache_sent_audio(user_data, chat_id: int, sent_message, result) -> None:
+    if sent_message.audio is None:
+        return
+    user_data["last_audio_source"] = AudioSource(
+        file_id=sent_message.audio.file_id,
+        chat_id=chat_id,
+        filename=result.filename,
+        title=result.title,
+        performer=result.performer,
+        duration=result.duration,
+        file_size=sent_message.audio.file_size,
+    )
+
+
 async def _send_audio(
     application: Application,
     chat_id: int,
-    result: DownloadedAudio,
-) -> None:
+    result: DownloadedAudio | TrimmedAudio,
+):
     attempts = 0
     while True:
         attempts += 1
@@ -223,10 +476,10 @@ async def _send_audio(
                             thumbnail_file,
                             filename="cover.jpg",
                         )
-                        await application.bot.send_audio(**payload)
+                        sent_message = await application.bot.send_audio(**payload)
                 else:
-                    await application.bot.send_audio(**payload)
-            return
+                    sent_message = await application.bot.send_audio(**payload)
+            return sent_message
         except RetryAfter as error:
             if attempts >= 2:
                 raise
@@ -305,6 +558,16 @@ def build_application(token: str) -> Application:
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("ayuda", help_command))
     application.add_handler(CommandHandler("calidad", quality_command))
+    application.add_handler(CommandHandler("r", trim_command))
+    application.add_handler(
+        MessageHandler(filters.Regex(_TRIM_TEXT_PATTERN), trim_text_command)
+    )
+    application.add_handler(
+        MessageHandler(
+            filters.AUDIO | filters.VOICE | filters.Document.ALL,
+            handle_audio_upload,
+        )
+    )
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
     )

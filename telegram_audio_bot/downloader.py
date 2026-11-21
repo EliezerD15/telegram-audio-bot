@@ -13,6 +13,10 @@ from typing import Awaitable, Callable
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from telegram_audio_bot.audio_processing import (
+    AudioProcessingError,
+    set_invisible_album_tag,
+)
 from telegram_audio_bot.config import DOWNLOAD_TIMEOUT_SECONDS, MAX_UPLOAD_BYTES
 from telegram_audio_bot.metadata import clean_mp3_filename, resolve_artist_title
 
@@ -109,6 +113,10 @@ async def download_audio(
         raise DownloadError("yt-dlp no generó el MP3 esperado.")
     if audio_path.stat().st_size == 0:
         raise DownloadError("El archivo de audio quedó vacío.")
+    try:
+        await set_invisible_album_tag(audio_path)
+    except AudioProcessingError as error:
+        raise DownloadError(str(error)) from error
     if audio_path.stat().st_size > MAX_UPLOAD_BYTES:
         raise DownloadError(
             "El MP3 supera el límite seguro de envío de Telegram (48 MB)."

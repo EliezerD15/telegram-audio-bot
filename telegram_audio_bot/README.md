@@ -39,6 +39,8 @@ docker run --rm -e TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" telegram-audio-bot
 
 - `/start` o `/ayuda`: instrucciones
 - `/calidad 320K`, `/calidad 192K` o `/calidad 128K`: elegir calidad por usuario
+- Responde a un audio con `r 0:20` o envía `/r 0:20` para quitar lo anterior
+- Envía un audio y luego `r 0:20` para recortar el último audio de ese chat
 - Envía un enlace individual de YouTube o `youtu.be`
 
 La calidad inicial es `192K`. Se puede cambiar con `DEFAULT_AUDIO_QUALITY`.
@@ -49,6 +51,9 @@ Cada petición usa una carpeta temporal propia. Se elimina después del envío o
 ante cualquier error. El bot usa `yt-dlp` sin shell, verifica la ruta final
 informada después del postprocesado y conserva la portada embebida aunque
 Telegram no acepte la miniatura por alguna anomalía del origen.
+El recorte admite `MM:SS`, `HH:MM:SS` y segundos enteros; genera MP3, mantiene
+las etiquetas y la portada incrustada, y deja el campo de álbum con un carácter
+Unicode invisible para evitar que el cliente muestre «Telegram».
 
 ## Comprobación local
 
