@@ -15,6 +15,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from telegram_audio_bot.audio_processing import (
     AudioProcessingError,
+    embed_cover_art,
     set_invisible_album_tag,
 )
 from telegram_audio_bot.config import DOWNLOAD_TIMEOUT_SECONDS, MAX_UPLOAD_BYTES
@@ -95,9 +96,7 @@ async def download_audio(
             quality,
             "--embed-thumbnail",
             "--add-metadata",
-            "--write-thumbnail",
-            "--convert-thumbnails",
-            "jpg",
+            "--write-all-thumbnails",
             "-o",
             output_template,
             "--print",
@@ -113,6 +112,12 @@ async def download_audio(
         raise DownloadError("yt-dlp no generó el MP3 esperado.")
     if audio_path.stat().st_size == 0:
         raise DownloadError("El archivo de audio quedó vacío.")
+    best_cover = _select_best_thumbnail(work_dir, audio_path)
+    if best_cover is not None:
+        try:
+            await embed_cover_art(audio_path, best_cover)
+        except AudioProcessingError as error:
+            raise DownloadError(str(error)) from error
     try:
         await set_invisible_album_tag(audio_path)
     except AudioProcessingError as error:
@@ -122,7 +127,7 @@ async def download_audio(
             "El MP3 supera el límite seguro de envío de Telegram (48 MB)."
         )
 
-    thumbnail_path = _make_telegram_thumbnail(info, work_dir, audio_path)
+    thumbnail_path = _make_telegram_thumbnail(work_dir, audio_path)
     filename = clean_mp3_filename(title, performer)
     final_path = work_dir / filename
     if final_path != audio_path:
@@ -306,21 +311,38 @@ def _resolve_final_path(output: str, work_dir: Path) -> Path:
     return resolved
 
 
-def _make_telegram_thumbnail(
-    info: dict[str, object],
+def _select_best_thumbnail(
     work_dir: Path,
     audio_path: Path,
 ) -> Path | None:
-    video_id = info.get("id")
-    preferred = work_dir / f"{video_id}.jpg" if video_id else None
-    candidates = [
+    candidates = (
         path
         for path in work_dir.iterdir()
         if path.is_file()
         and path != audio_path
+        and path.name != "telegram-thumbnail.jpg"
         and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}
-    ]
-    source = preferred if preferred in candidates else next(iter(candidates), None)
+    )
+    ranked: list[tuple[int, int, int, Path]] = []
+    for path in candidates:
+        try:
+            with Image.open(path) as image:
+                width, height = image.size
+            ranked.append(
+                (width * height, min(width, height), path.stat().st_size, path)
+            )
+        except (OSError, UnidentifiedImageError):
+            logger.info("Se omitió una miniatura ilegible: %s", path.name)
+    if not ranked:
+        return None
+    return max(ranked, key=lambda candidate: candidate[:3])[3]
+
+
+def _make_telegram_thumbnail(
+    work_dir: Path,
+    audio_path: Path,
+) -> Path | None:
+    source = _select_best_thumbnail(work_dir, audio_path)
     if source is None:
         return None
 

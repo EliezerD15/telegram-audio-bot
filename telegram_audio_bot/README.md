@@ -50,7 +50,9 @@ descargas y rechaza MP3 finales mayores de 48 MB.
 Cada petición usa una carpeta temporal propia. Se elimina después del envío o
 ante cualquier error. El bot usa `yt-dlp` sin shell, verifica la ruta final
 informada después del postprocesado y conserva la portada embebida aunque
-Telegram no acepte la miniatura por alguna anomalía del origen.
+Telegram no acepte la miniatura por alguna anomalía del origen. Descarga las
+variantes disponibles de la portada y elige la de mayor resolución para
+incrustarla; la miniatura enviada por `sendAudio` se adapta al límite de Telegram.
 El recorte admite `MM:SS`, `HH:MM:SS` y segundos enteros; genera MP3, mantiene
 las etiquetas y la portada incrustada, y deja el campo de álbum con un carácter
 Unicode invisible para evitar que el cliente muestre «Telegram».

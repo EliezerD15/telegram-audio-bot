@@ -6,13 +6,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from PIL import Image
+
 from telegram_audio_bot.audio_processing import (
     INVISIBLE_ALBUM,
+    embed_cover_art,
     parse_start_time,
     probe_audio,
     set_invisible_album_tag,
     trim_audio,
 )
+from telegram_audio_bot.downloader import _select_best_thumbnail
 
 
 class StartTimeTests(unittest.TestCase):
@@ -47,6 +51,17 @@ class AudioTrimIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(original_probe.performer, "Fixture artist")
             self.assertTrue(original_probe.cover_streams)
 
+            Image.new("RGB", (128, 128), "green").save(work_dir / "small.jpg")
+            Image.new("RGB", (800, 600), "purple").save(work_dir / "largest.png")
+            largest = _select_best_thumbnail(work_dir, source)
+            self.assertEqual(largest, work_dir / "largest.png")
+            await embed_cover_art(source, largest)
+            high_quality_probe = await probe_audio(source)
+            self.assertEqual(
+                (high_quality_probe.cover_streams[0].width, high_quality_probe.cover_streams[0].height),
+                (800, 600),
+            )
+
             await set_invisible_album_tag(source)
             result = await trim_audio(
                 source_path=source,
@@ -62,6 +77,10 @@ class AudioTrimIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(trimmed_probe.duration_seconds, 1.8)
             self.assertLess(trimmed_probe.duration_seconds, 2.5)
             self.assertTrue(trimmed_probe.cover_streams)
+            self.assertEqual(
+                (trimmed_probe.cover_streams[0].width, trimmed_probe.cover_streams[0].height),
+                (800, 600),
+            )
 
             metadata = json.loads(
                 subprocess.check_output(

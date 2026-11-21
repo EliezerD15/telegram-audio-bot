@@ -30,6 +30,8 @@ class AudioProcessingError(RuntimeError):
 class CoverStream:
     index: int
     codec: str
+    width: int | None
+    height: int | None
 
 
 @dataclass(frozen=True)
@@ -131,6 +133,8 @@ async def probe_audio(audio_path: Path) -> AudioProbe:
         CoverStream(
             index=int(stream["index"]),
             codec=str(stream.get("codec_name") or ""),
+            width=_int_or_none(stream.get("width")),
+            height=_int_or_none(stream.get("height")),
         )
         for stream in streams
         if isinstance(stream, dict)
@@ -303,6 +307,76 @@ async def set_invisible_album_tag(audio_path: Path) -> None:
         temporary_path.unlink(missing_ok=True)
 
 
+async def embed_cover_art(audio_path: Path, cover_path: Path) -> None:
+    """Replace embedded art with the selected highest-resolution thumbnail."""
+    if not cover_path.is_file():
+        raise AudioProcessingError("No se encontró la portada de mayor resolución.")
+    probe = await probe_audio(audio_path)
+    temporary_path = audio_path.with_name(f".{audio_path.stem}-cover.mp3")
+    embed_path = cover_path
+    converted_path: Path | None = None
+    if cover_path.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+        converted_path = audio_path.with_name(f".{audio_path.stem}-cover.png")
+        try:
+            with Image.open(cover_path) as image:
+                image.seek(0)
+                mode = "RGBA" if "A" in image.getbands() else "RGB"
+                image.convert(mode).save(converted_path, format="PNG", optimize=True)
+        except (OSError, UnidentifiedImageError) as error:
+            raise AudioProcessingError(
+                "No pude leer la portada de mayor resolución."
+            ) from error
+        embed_path = converted_path
+
+    command = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-i",
+        str(audio_path),
+        "-i",
+        str(embed_path),
+        "-map",
+        f"0:{probe.audio_stream_index}",
+        "-map",
+        "1:v:0",
+        "-map_metadata",
+        "0",
+        "-c:a",
+        "copy",
+        "-c:v",
+        "copy",
+        "-id3v2_version",
+        "3",
+        "-disposition:v:0",
+        "attached_pic",
+        "-metadata:s:v:0",
+        "title=Album cover",
+        "-metadata:s:v:0",
+        "comment=Cover (front)",
+        str(temporary_path),
+    ]
+
+    try:
+        await _run_tool(
+            command,
+            timeout=PROCESS_TIMEOUT_SECONDS,
+            error_message="No pude incrustar la portada de mayor resolución.",
+        )
+        if not temporary_path.is_file() or temporary_path.stat().st_size == 0:
+            raise AudioProcessingError(
+                "ffmpeg no generó el MP3 con la portada de mayor resolución."
+            )
+        temporary_path.replace(audio_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+        if converted_path is not None:
+            converted_path.unlink(missing_ok=True)
+
+
 async def _make_cover_thumbnail(
     audio_path: Path,
     covers: tuple[CoverStream, ...],
@@ -441,5 +515,12 @@ def _tag(tags: dict[str, object], name: str) -> str | None:
 def _float_or_none(value: object) -> float | None:
     try:
         return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _int_or_none(value: object) -> int | None:
+    try:
+        return int(value)
     except (TypeError, ValueError):
         return None
