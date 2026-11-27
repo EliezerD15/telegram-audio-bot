@@ -54,6 +54,24 @@ class LinkCommandTests(unittest.TestCase):
             ],
         )
 
+    def test_extracts_only_links_from_timestamped_chat_export(self) -> None:
+        exported_messages = (
+            "[27/11/2026 7:59 a.\u00a0m.] Eliezer David: "
+            "https://www.youtube.com/watch?v=zmQBDH5JhXo\n"
+            "[27/11/2026 7:59 a.\u00a0m.] Eliezer David: "
+            "https://www.youtube.com/watch?v=BM4IufnKQ14\n"
+            "[27/11/2026 8:00 a.\u00a0m.] Eliezer David: "
+            "https://www.youtube.com/watch?v=ghnzrArNmz0"
+        )
+        self.assertEqual(
+            _extract_youtube_links(exported_messages),
+            [
+                "https://www.youtube.com/watch?v=zmQBDH5JhXo",
+                "https://www.youtube.com/watch?v=BM4IufnKQ14",
+                "https://www.youtube.com/watch?v=ghnzrArNmz0",
+            ],
+        )
+
     def test_rejects_unsupported_hosts(self) -> None:
         with self.assertRaisesRegex(ValueError, "YouTube"):
             _extract_youtube_links("https://example.com/audio")

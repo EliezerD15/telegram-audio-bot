@@ -98,7 +98,9 @@ async def start(
         "Para recortar, responde a un audio con r 0:20 o envía /r 0:20. "
         "También puedes mandar primero un audio y luego usar r 0:20.\n\n"
         "Para ordenar varios enlaces sin descargarlos, usa /link seguido "
-        "de los enlaces o responde con /link a un mensaje que los contenga."
+        "de los enlaces o responde con /link a un mensaje que los contenga. "
+        "También acepta bloques copiados con fecha y nombre del remitente; "
+        "solo extrae y organiza sus enlaces."
     )
 
 
