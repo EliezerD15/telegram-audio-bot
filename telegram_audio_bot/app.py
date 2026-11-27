@@ -56,6 +56,8 @@ logger = logging.getLogger("telegram_audio_bot")
 _URL_PATTERN = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 _TRIM_TEXT_PATTERN = re.compile(r"(?i)^r(?:\s+(.+))?$")
 _LINK_MESSAGE_LIMIT = 3900
+_MAX_COLLECTED_LINKS = 1000
+_LINK_COLLECTIONS_KEY = "youtube_link_collections"
 _AUDIO_SUFFIXES = {
     ".aac",
     ".flac",
@@ -98,9 +100,9 @@ async def start(
         "Para recortar, responde a un audio con r 0:20 o envía /r 0:20. "
         "También puedes mandar primero un audio y luego usar r 0:20.\n\n"
         "Para ordenar varios enlaces sin descargarlos, usa /link seguido "
-        "de los enlaces o responde con /link a un mensaje que los contenga. "
-        "También acepta bloques copiados con fecha y nombre del remitente; "
-        "solo extrae y organiza sus enlaces."
+        "de los enlaces, o envía /link para iniciar una lista. Puedes mandar "
+        "los enlaces en varios mensajes y terminar con /finlink. También "
+        "acepta bloques copiados con fecha y remitente; solo organiza sus enlaces."
     )
 
 
@@ -117,15 +119,63 @@ async def link_command(
         replied_message = message.reply_to_message
         source_text = replied_message.text or replied_message.caption or ""
 
+    if not source_text:
+        _start_link_collection(context.user_data, message.chat_id)
+        await _reply_bold(
+            message,
+            "Lista iniciada. Envía enlaces en uno o varios mensajes y usa "
+            "/finlink para recibirlos organizados.",
+        )
+        return
+
     try:
         links = _extract_youtube_links(source_text)
         if not links:
             await _reply_bold(
                 message,
-                "Uso: /link enlace1 enlace2 enlace3. "
-                "También puedes responder con /link a un mensaje con enlaces.",
+                "No encontré enlaces de YouTube. Envía los enlaces y termina "
+                "la lista con /finlink.",
             )
             return
+        collected = _append_link_collection(
+            context.user_data,
+            message.chat_id,
+            links,
+        )
+    except ValueError as error:
+        await _reply_bold(message, str(error))
+        return
+
+    await _reply_bold(
+        message,
+        _link_collection_status(len(links), len(collected)),
+    )
+
+
+async def link_finish_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+
+    links = _get_link_collection(context.user_data, message.chat_id)
+    if links is None:
+        await _reply_bold(
+            message,
+            "No hay una lista activa. Usa /link para iniciar una.",
+        )
+        return
+    if not links:
+        _clear_link_collection(context.user_data, message.chat_id)
+        await _reply_bold(
+            message,
+            "La lista no tenía enlaces; no envié ningún resultado.",
+        )
+        return
+
+    try:
         chunks = _group_link_messages(links)
     except ValueError as error:
         await _reply_bold(message, str(error))
@@ -133,6 +183,7 @@ async def link_command(
 
     for chunk in chunks:
         await _reply_bold(message, chunk)
+    _clear_link_collection(context.user_data, message.chat_id)
 
 
 def _extract_youtube_links(text: str) -> list[str]:
@@ -172,6 +223,52 @@ def _group_link_messages(
     if current:
         chunks.append(current)
     return chunks
+
+
+def _get_link_collection(user_data, chat_id: int) -> list[str] | None:
+    collections = user_data.get(_LINK_COLLECTIONS_KEY)
+    if not isinstance(collections, dict):
+        return None
+    links = collections.get(str(chat_id))
+    return links if isinstance(links, list) else None
+
+
+def _start_link_collection(user_data, chat_id: int) -> list[str]:
+    collections = user_data.setdefault(_LINK_COLLECTIONS_KEY, {})
+    if not isinstance(collections, dict):
+        collections = {}
+        user_data[_LINK_COLLECTIONS_KEY] = collections
+    return collections.setdefault(str(chat_id), [])
+
+
+def _append_link_collection(
+    user_data,
+    chat_id: int,
+    links: list[str],
+) -> list[str]:
+    collected = _start_link_collection(user_data, chat_id)
+    if len(collected) + len(links) > _MAX_COLLECTED_LINKS:
+        raise ValueError(
+            f"La lista admite hasta {_MAX_COLLECTED_LINKS} enlaces."
+        )
+    collected.extend(links)
+    return collected
+
+
+def _clear_link_collection(user_data, chat_id: int) -> None:
+    collections = user_data.get(_LINK_COLLECTIONS_KEY)
+    if not isinstance(collections, dict):
+        return
+    collections.pop(str(chat_id), None)
+    if not collections:
+        user_data.pop(_LINK_COLLECTIONS_KEY, None)
+
+
+def _link_collection_status(added: int, total: int) -> str:
+    return (
+        f"Añadí {added} enlace(s). La lista tiene {total}. "
+        "Envía más enlaces o usa /finlink para terminar."
+    )
 
 
 async def quality_command(
@@ -214,18 +311,59 @@ async def handle_text(
     if message is None or user is None or message.text is None:
         return
 
-    urls = [match.rstrip(".,;!?)]}") for match in _URL_PATTERN.findall(message.text)]
-    if len(urls) != 1:
-        await _reply_bold(
-            message,
-            "Envíame un solo enlace de YouTube en cada mensaje."
-        )
-        return
+    collection = _get_link_collection(context.user_data, message.chat_id)
     try:
-        url = validate_source_url(urls[0])
+        urls = _extract_youtube_links(message.text)
     except ValueError as error:
         await _reply_bold(message, str(error))
         return
+
+    if collection is not None:
+        if not urls:
+            await _reply_bold(
+                message,
+                "La lista sigue activa. Envía enlaces o usa /finlink para terminar.",
+            )
+            return
+        try:
+            collected = _append_link_collection(
+                context.user_data,
+                message.chat_id,
+                urls,
+            )
+        except ValueError as error:
+            await _reply_bold(message, str(error))
+            return
+        await _reply_bold(
+            message,
+            _link_collection_status(len(urls), len(collected)),
+        )
+        return
+
+    if len(urls) > 1:
+        try:
+            collected = _append_link_collection(
+                context.user_data,
+                message.chat_id,
+                urls,
+            )
+        except ValueError as error:
+            await _reply_bold(message, str(error))
+            return
+        await _reply_bold(
+            message,
+            _link_collection_status(len(urls), len(collected)),
+        )
+        return
+
+    if not urls:
+        await _reply_bold(
+            message,
+            "Envíame un enlace individual de YouTube para descargarlo. "
+            "Para organizar varios, envíalos juntos o inicia una lista con /link.",
+        )
+        return
+    url = urls[0]
 
     quality = str(context.user_data.get("audio_quality", DEFAULT_QUALITY))
     status = await _reply_bold(
@@ -633,6 +771,7 @@ def build_application(token: str) -> Application:
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("ayuda", help_command))
     application.add_handler(CommandHandler("link", link_command))
+    application.add_handler(CommandHandler("finlink", link_finish_command))
     application.add_handler(CommandHandler("calidad", quality_command))
     application.add_handler(CommandHandler("r", trim_command))
     application.add_handler(

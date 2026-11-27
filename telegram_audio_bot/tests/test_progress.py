@@ -1,10 +1,16 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from telegram_audio_bot.app import (
+    _append_link_collection,
     _bold_html,
     _extract_youtube_links,
     _format_progress,
+    _get_link_collection,
     _group_link_messages,
+    handle_text,
+    link_finish_command,
 )
 from telegram_audio_bot.downloader import (
     DownloadProgress,
@@ -92,6 +98,84 @@ class LinkCommandTests(unittest.TestCase):
     def test_rejects_link_longer_than_message_limit(self) -> None:
         with self.assertRaisesRegex(ValueError, "demasiado largo"):
             _group_link_messages(["https://youtube.com/" + "x" * 20], limit=10)
+
+
+class LinkCollectionHandlerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_multiple_messages_collect_without_downloading(self) -> None:
+        context = SimpleNamespace(user_data={})
+        user = SimpleNamespace(id=77)
+        first_links = (
+            "https://youtube.com/watch?v=first "
+            "https://youtube.com/watch?v=second"
+        )
+        first_message = SimpleNamespace(
+            text=first_links,
+            chat_id=123,
+            reply_text=AsyncMock(),
+        )
+        update = SimpleNamespace(
+            effective_message=first_message,
+            effective_user=user,
+        )
+
+        with patch("telegram_audio_bot.app.download_audio", new_callable=AsyncMock) as download:
+            await handle_text(update, context)
+            self.assertEqual(
+                _get_link_collection(context.user_data, 123),
+                [
+                    "https://youtube.com/watch?v=first",
+                    "https://youtube.com/watch?v=second",
+                ],
+            )
+
+            second_message = SimpleNamespace(
+                text="https://youtu.be/third",
+                chat_id=123,
+                reply_text=AsyncMock(),
+            )
+            update.effective_message = second_message
+            await handle_text(update, context)
+            download.assert_not_awaited()
+
+        finish_message = SimpleNamespace(
+            chat_id=123,
+            reply_text=AsyncMock(),
+        )
+        update.effective_message = finish_message
+        await link_finish_command(update, context)
+
+        sent_text = finish_message.reply_text.await_args.args[0]
+        self.assertIn("https://youtube.com/watch?v=first", sent_text)
+        self.assertIn("https://youtube.com/watch?v=second", sent_text)
+        self.assertIn("https://youtu.be/third", sent_text)
+        self.assertLess(
+            sent_text.index("v=first"),
+            sent_text.index("v=second"),
+        )
+        self.assertLess(
+            sent_text.index("v=second"),
+            sent_text.index("youtu.be/third"),
+        )
+        self.assertIsNone(_get_link_collection(context.user_data, 123))
+
+    async def test_finish_sends_long_list_as_multiple_messages(self) -> None:
+        context = SimpleNamespace(user_data={})
+        links = [
+            "https://youtube.com/watch?v=" + "a" * 2050,
+            "https://youtube.com/watch?v=" + "b" * 2050,
+        ]
+        _append_link_collection(context.user_data, 555, links)
+        message = SimpleNamespace(
+            chat_id=555,
+            reply_text=AsyncMock(),
+        )
+        update = SimpleNamespace(effective_message=message)
+
+        await link_finish_command(update, context)
+
+        self.assertEqual(message.reply_text.await_count, 2)
+        self.assertIn("v=" + "a" * 20, message.reply_text.await_args_list[0].args[0])
+        self.assertIn("v=" + "b" * 20, message.reply_text.await_args_list[1].args[0])
 
 
 if __name__ == "__main__":
