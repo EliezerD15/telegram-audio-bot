@@ -55,6 +55,7 @@ logger = logging.getLogger("telegram_audio_bot")
 
 _URL_PATTERN = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 _TRIM_TEXT_PATTERN = re.compile(r"(?i)^r(?:\s+(.+))?$")
+_LINK_MESSAGE_LIMIT = 3900
 _AUDIO_SUFFIXES = {
     ".aac",
     ".flac",
@@ -95,8 +96,80 @@ async def start(
         f"{context.user_data.get('audio_quality', DEFAULT_QUALITY)}.\n"
         "Cámbiala con /calidad 320K, /calidad 192K o /calidad 128K.\n\n"
         "Para recortar, responde a un audio con r 0:20 o envía /r 0:20. "
-        "También puedes mandar primero un audio y luego usar r 0:20."
+        "También puedes mandar primero un audio y luego usar r 0:20.\n\n"
+        "Para ordenar varios enlaces sin descargarlos, usa /link seguido "
+        "de los enlaces o responde con /link a un mensaje que los contenga."
     )
+
+
+async def link_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+
+    source_text = " ".join(context.args)
+    if not source_text and message.reply_to_message is not None:
+        replied_message = message.reply_to_message
+        source_text = replied_message.text or replied_message.caption or ""
+
+    try:
+        links = _extract_youtube_links(source_text)
+        if not links:
+            await _reply_bold(
+                message,
+                "Uso: /link enlace1 enlace2 enlace3. "
+                "También puedes responder con /link a un mensaje con enlaces.",
+            )
+            return
+        chunks = _group_link_messages(links)
+    except ValueError as error:
+        await _reply_bold(message, str(error))
+        return
+
+    for chunk in chunks:
+        await _reply_bold(message, chunk)
+
+
+def _extract_youtube_links(text: str) -> list[str]:
+    raw_links = [
+        match.rstrip(".,;!?)]}")
+        for match in _URL_PATTERN.findall(text)
+    ]
+    if not raw_links:
+        return []
+
+    links = []
+    for link in raw_links:
+        try:
+            links.append(validate_source_url(link))
+        except ValueError as error:
+            raise ValueError(
+                "Todos los enlaces deben ser enlaces públicos de YouTube o youtu.be."
+            ) from error
+    return links
+
+
+def _group_link_messages(
+    links: list[str],
+    limit: int = _LINK_MESSAGE_LIMIT,
+) -> list[str]:
+    chunks: list[str] = []
+    current = ""
+    for link in links:
+        if len(link) > limit:
+            raise ValueError("Uno de los enlaces es demasiado largo para organizarlo.")
+        candidate = f"{current}, {link}" if current else link
+        if current and len(candidate) > limit:
+            chunks.append(current)
+            current = link
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 async def quality_command(
@@ -557,6 +630,7 @@ def build_application(token: str) -> Application:
     application = ApplicationBuilder().token(token).build()
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("ayuda", help_command))
+    application.add_handler(CommandHandler("link", link_command))
     application.add_handler(CommandHandler("calidad", quality_command))
     application.add_handler(CommandHandler("r", trim_command))
     application.add_handler(

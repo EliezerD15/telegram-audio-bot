@@ -39,6 +39,8 @@ docker run --rm -e TELEGRAM_BOT_TOKEN="$TELEGRAM_BOT_TOKEN" telegram-audio-bot
 
 - `/start` o `/ayuda`: instrucciones
 - `/calidad 320K`, `/calidad 192K` o `/calidad 128K`: elegir calidad por usuario
+- `/link URL1 URL2 ...`: organizar varios enlaces de YouTube en una lista separada por comas, sin descargarlos
+- Responde a un mensaje con enlaces usando `/link` para organizarlos
 - Responde a un audio con `r 0:20` o envía `/r 0:20` para quitar lo anterior
 - Envía un audio y luego `r 0:20` para recortar el último audio de ese chat
 - Envía un enlace individual de YouTube o `youtu.be`

@@ -1,6 +1,11 @@
 import unittest
 
-from telegram_audio_bot.app import _bold_html, _format_progress
+from telegram_audio_bot.app import (
+    _bold_html,
+    _extract_youtube_links,
+    _format_progress,
+    _group_link_messages,
+)
 from telegram_audio_bot.downloader import (
     DownloadProgress,
     _parse_progress_line,
@@ -33,6 +38,42 @@ class ProgressTests(unittest.TestCase):
             _bold_html("<audio> & portada"),
             "<b>&lt;audio&gt; &amp; portada</b>",
         )
+
+
+class LinkCommandTests(unittest.TestCase):
+    def test_extracts_and_preserves_youtube_link_order(self) -> None:
+        links = _extract_youtube_links(
+            "/link https://youtube.com/watch?v=first, "
+            "https://youtu.be/second."
+        )
+        self.assertEqual(
+            links,
+            [
+                "https://youtube.com/watch?v=first",
+                "https://youtu.be/second",
+            ],
+        )
+
+    def test_rejects_unsupported_hosts(self) -> None:
+        with self.assertRaisesRegex(ValueError, "YouTube"):
+            _extract_youtube_links("https://example.com/audio")
+
+    def test_groups_long_lists_without_losing_links(self) -> None:
+        links = [
+            "https://youtube.com/watch?v=first",
+            "https://youtube.com/watch?v=second",
+            "https://youtube.com/watch?v=third",
+        ]
+        chunks = _group_link_messages(links, limit=55)
+        self.assertEqual(len(chunks), 3)
+        self.assertEqual(
+            [link for chunk in chunks for link in chunk.split(", ")],
+            links,
+        )
+
+    def test_rejects_link_longer_than_message_limit(self) -> None:
+        with self.assertRaisesRegex(ValueError, "demasiado largo"):
+            _group_link_messages(["https://youtube.com/" + "x" * 20], limit=10)
 
 
 if __name__ == "__main__":
