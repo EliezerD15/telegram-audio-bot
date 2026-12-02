@@ -3,12 +3,15 @@ from __future__ import annotations
 import asyncio
 from html import escape
 import logging
+import os
 import re
 import shutil
 import tempfile
 from dataclasses import dataclass
 from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 
 from telegram import InputFile, Update
 from telegram.constants import ParseMode
@@ -71,6 +74,44 @@ _AUDIO_SUFFIXES = {
 }
 _DOWNLOADS = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 _USER_LOCKS = [asyncio.Lock() for _ in range(32)]
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path != "/health":
+            self.send_error(404)
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"ok\n")
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+def start_health_server() -> ThreadingHTTPServer | None:
+    raw_port = os.getenv("PORT")
+    if not raw_port:
+        logger.info("PORT no está definido; no se inicia el servidor HTTP.")
+        return None
+
+    try:
+        port = int(raw_port)
+    except ValueError as error:
+        raise RuntimeError("PORT debe ser un número entero válido.") from error
+    if not 1 <= port <= 65535:
+        raise RuntimeError("PORT debe estar entre 1 y 65535.")
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    Thread(
+        target=server.serve_forever,
+        name="telegram-health-server",
+        daemon=True,
+    ).start()
+    logger.info("Servidor HTTP de salud escuchando en 0.0.0.0:%s", port)
+    return server
 
 
 @dataclass(frozen=True)
@@ -796,6 +837,7 @@ def main() -> None:
             "No se encontró ffmpeg. Instálalo o usa la imagen Docker incluida."
         )
     logger.info("Bot iniciado; calidad predeterminada: %s", DEFAULT_QUALITY)
+    start_health_server()
     build_application(token).run_polling(
         allowed_updates=Update.ALL_TYPES,
     )

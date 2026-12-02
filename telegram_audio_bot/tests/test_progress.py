@@ -1,5 +1,9 @@
+import os
+import socket
 import unittest
 from types import SimpleNamespace
+from urllib.error import HTTPError
+from urllib.request import urlopen
 from unittest.mock import AsyncMock, patch
 
 from telegram_audio_bot.app import (
@@ -11,6 +15,7 @@ from telegram_audio_bot.app import (
     _group_link_messages,
     handle_text,
     link_finish_command,
+    start_health_server,
 )
 from telegram_audio_bot.downloader import (
     DownloadProgress,
@@ -176,6 +181,39 @@ class LinkCollectionHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message.reply_text.await_count, 2)
         self.assertIn("v=" + "a" * 20, message.reply_text.await_args_list[0].args[0])
         self.assertIn("v=" + "b" * 20, message.reply_text.await_args_list[1].args[0])
+
+
+class HealthServerTests(unittest.TestCase):
+    def test_health_endpoint_returns_ok(self) -> None:
+        with socket.socket() as socket_probe:
+            socket_probe.bind(("127.0.0.1", 0))
+            port = socket_probe.getsockname()[1]
+
+        with patch.dict(os.environ, {"PORT": str(port)}):
+            server = start_health_server()
+        assert server is not None
+
+        try:
+            with urlopen(
+                f"http://127.0.0.1:{server.server_port}/health",
+                timeout=2,
+            ) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read(), b"ok\n")
+
+            with self.assertRaises(HTTPError) as error:
+                urlopen(
+                    f"http://127.0.0.1:{server.server_port}/",
+                    timeout=2,
+                )
+            self.assertEqual(error.exception.code, 404)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_health_server_is_skipped_without_port(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(start_health_server())
 
 
 if __name__ == "__main__":

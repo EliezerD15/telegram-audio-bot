@@ -24,7 +24,9 @@ python -m telegram_audio_bot.app
 ```
 
 El flujo de trabajo `Telegram Audio Bot` ejecuta ese mismo comando. El proceso
-usa long polling, por lo que no necesita un puerto HTTP público.
+usa long polling. Si el entorno define `PORT`, también expone `GET /health`
+en ese puerto para los health checks de un Web Service; sin `PORT`, no inicia
+el servidor HTTP.
 
 ## Ejecutar con Docker
 
